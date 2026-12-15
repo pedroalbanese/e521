@@ -1,4 +1,4 @@
-package e521fiat
+package e521
 
 import (
 	"encoding/asn1"

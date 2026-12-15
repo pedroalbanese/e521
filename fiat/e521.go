@@ -1,4 +1,4 @@
-package e521fiat
+package e521
 
 import (
 	"crypto/rand"
@@ -786,3 +786,4 @@ func ParsePrivateKey(der []byte) (*PrivateKey, error) {
 		curve: E521,
 	}, nil
 }
+

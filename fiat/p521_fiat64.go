@@ -36,7 +36,7 @@
 //
 //                            if x1 & (2^576-1) < 2^575 then x1 & (2^576-1) else (x1 & (2^576-1)) - 2^576
 
-package e521fiat
+package e521
 
 import "math/bits"
 
