@@ -3,6 +3,7 @@ package e521fiat
 import (
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/asn1"
 	"encoding/hex"
 	"errors"
 	"math/big"
@@ -613,4 +614,175 @@ func (pub *PublicKey) VerifyKnowledge(proof []byte) bool {
 // constantTimeEqual (auxiliar)
 func constantTimeEqual(a, b *FieldElement) bool {
 	return a.Equal(b) == 1 && subtle.ConstantTimeCompare([]byte{1}, []byte{1}) == 1
+}
+
+type pkAlgorithmIdentifier struct {
+	Algorithm  asn1.ObjectIdentifier
+	Parameters asn1.RawValue `asn1:"optional"`
+}
+
+var oidE521EdDSA = asn1.ObjectIdentifier{
+	1, 3, 101, 999,
+}
+
+// Marshal serializa um ponto no formato não comprimido.
+func (curve *Curve) Marshal(x, y *FieldElement) []byte {
+	const byteLen = 66
+
+	ret := make([]byte, 1+2*byteLen)
+	ret[0] = 4
+
+	copy(ret[1:1+byteLen], x.Bytes())
+	copy(ret[1+byteLen:], y.Bytes())
+
+	return ret
+}
+
+// Unmarshal desserializa um ponto no formato não comprimido.
+func (curve *Curve) Unmarshal(data []byte) (*FieldElement, *FieldElement) {
+	const byteLen = 66
+
+	if len(data) != 1+2*byteLen {
+		return nil, nil
+	}
+
+	if data[0] != 4 {
+		return nil, nil
+	}
+
+	x := new(FieldElement)
+	y := new(FieldElement)
+
+	if _, err := x.SetBytes(data[1 : 1+byteLen]); err != nil {
+		return nil, nil
+	}
+
+	if _, err := y.SetBytes(data[1+byteLen:]); err != nil {
+		return nil, nil
+	}
+
+	if !curve.IsOnCurve(x, y) {
+		return nil, nil
+	}
+
+	return x, y
+}
+
+func (pub *PublicKey) MarshalPKCS8PublicKey() ([]byte, error) {
+	if pub == nil || pub.X == nil || pub.Y == nil {
+		return nil, errors.New("invalid public key")
+	}
+
+	compressedPubKey := E521.CompressPoint(pub.X, pub.Y)
+
+	subjectPublicKeyInfo := struct {
+		Algorithm pkAlgorithmIdentifier
+		PublicKey asn1.BitString
+	}{
+		Algorithm: pkAlgorithmIdentifier{
+			Algorithm: oidE521EdDSA,
+		},
+		PublicKey: asn1.BitString{
+			Bytes:     compressedPubKey,
+			BitLength: len(compressedPubKey) * 8,
+		},
+	}
+
+	return asn1.Marshal(subjectPublicKeyInfo)
+}
+
+func ParsePublicKey(der []byte) (*PublicKey, error) {
+	var publicKeyInfo struct {
+		Algorithm pkAlgorithmIdentifier
+		PublicKey asn1.BitString
+	}
+
+	rest, err := asn1.Unmarshal(der, &publicKeyInfo)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(rest) != 0 {
+		return nil, errors.New("trailing data in public key")
+	}
+
+	if !publicKeyInfo.Algorithm.Algorithm.Equal(oidE521EdDSA) {
+		return nil, errors.New("unsupported curve OID")
+	}
+
+	if len(publicKeyInfo.PublicKey.Bytes) != 66 {
+		return nil, errors.New("invalid public key length")
+	}
+
+	x, y, err := E521.DecompressPoint(publicKeyInfo.PublicKey.Bytes)
+	if err != nil {
+		return nil, err
+	}
+
+	return &PublicKey{
+		X: x,
+		Y: y,
+	}, nil
+}
+
+func (priv *PrivateKey) MarshalPKCS8PrivateKey() ([]byte, error) {
+	if priv == nil || priv.D == nil {
+		return nil, errors.New("invalid private key")
+	}
+
+	dBytes := littleIntToBytes(priv.D, 66)
+
+	privateKeyInfo := struct {
+		Version             int
+		PrivateKeyAlgorithm pkAlgorithmIdentifier
+		PrivateKey          []byte
+	}{
+		Version: 0,
+		PrivateKeyAlgorithm: pkAlgorithmIdentifier{
+			Algorithm: oidE521EdDSA,
+		},
+		PrivateKey: dBytes,
+	}
+
+	return asn1.Marshal(privateKeyInfo)
+}
+
+func ParsePrivateKey(der []byte) (*PrivateKey, error) {
+	var privateKeyInfo struct {
+		Version             int
+		PrivateKeyAlgorithm pkAlgorithmIdentifier
+		PrivateKey          []byte
+	}
+
+	rest, err := asn1.Unmarshal(der, &privateKeyInfo)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(rest) != 0 {
+		return nil, errors.New("trailing data in private key")
+	}
+
+	if privateKeyInfo.Version != 0 {
+		return nil, errors.New("unsupported private key version")
+	}
+
+	if !privateKeyInfo.PrivateKeyAlgorithm.Algorithm.Equal(oidE521EdDSA) {
+		return nil, errors.New("unsupported curve OID")
+	}
+
+	if len(privateKeyInfo.PrivateKey) != 66 {
+		return nil, errors.New("invalid private key length")
+	}
+
+	d := bytesToLittleInt(privateKeyInfo.PrivateKey)
+
+	if d.Sign() < 0 || d.Cmp(curveN) >= 0 {
+		return nil, errors.New("invalid private scalar")
+	}
+
+	return &PrivateKey{
+		D:     d,
+		curve: E521,
+	}, nil
 }
