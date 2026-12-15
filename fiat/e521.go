@@ -622,7 +622,7 @@ type pkAlgorithmIdentifier struct {
 }
 
 var oidE521EdDSA = asn1.ObjectIdentifier{
-	1, 3, 101, 999,
+	1, 3, 6, 1, 4, 1, 44588, 2, 1,
 }
 
 // Marshal serializa um ponto no formato não comprimido.
