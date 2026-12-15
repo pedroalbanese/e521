@@ -423,8 +423,13 @@ func GenerateKey() (*PrivateKey, error) {
 	if _, err := rand.Read(seed); err != nil {
 		return nil, err
 	}
+
 	d := new(big.Int).SetBytes(seed)
-	return &PrivateKey{D: d, curve: E521}, nil
+
+	return &PrivateKey{
+		D:     d,
+		curve: E521,
+	}, nil
 }
 
 // ============================================================
@@ -730,7 +735,7 @@ func (priv *PrivateKey) MarshalPKCS8PrivateKey() ([]byte, error) {
 		return nil, errors.New("invalid private key")
 	}
 
-	dBytes := littleIntToBytes(priv.D, 66)
+	dBytes := bigIntToBytes66(priv.D)
 
 	privateKeyInfo := struct {
 		Version             int
@@ -775,15 +780,10 @@ func ParsePrivateKey(der []byte) (*PrivateKey, error) {
 		return nil, errors.New("invalid private key length")
 	}
 
-	d := bytesToLittleInt(privateKeyInfo.PrivateKey)
-
-	if d.Sign() < 0 || d.Cmp(curveN) >= 0 {
-		return nil, errors.New("invalid private scalar")
-	}
+	d := new(big.Int).SetBytes(privateKeyInfo.PrivateKey)
 
 	return &PrivateKey{
 		D:     d,
 		curve: E521,
 	}, nil
 }
-
