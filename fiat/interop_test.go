@@ -103,7 +103,7 @@ const (
 // certificado raiz ICP-Brasil v7 usando Ed521, sem usar crypto/x509.
 func TestICPBrasilV7SelfSignature(t *testing.T) {
 	// Carrega o certificado
-	certPEM, err := os.ReadFile("../../testdata/ICP-Brasilv7.crt")
+	certPEM, err := os.ReadFile("../testdata/ICP-Brasilv7.crt")
 	if err != nil {
 		t.Fatalf("read cert: %v", err)
 	}
