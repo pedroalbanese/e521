@@ -53,9 +53,24 @@ func main() {
 }
 ```
 
+## Security notice — constant-time operations
+
+This package uses `math/big` for field and scalar arithmetic, which is **not
+constant-time**. It is suitable for verification, testing, and interoperability
+checks, but **must not** be used for signing or any operation involving secret
+key material in a timing-sensitive environment.
+
+For constant-time operations — signing, key generation, ZKP proving, and any
+path that touches the private seed or nonce — use the Fiat-Crypto backend
+instead:
+
+```go
+import "github.com/pedroalbanese/e521/fiat"
+```
+
 ## License
 
 This project is licensed under the ISC License.
 
-#### Copyright (c) 2020-2025 Pedro F. Albanese - ALBANESE Research Lab.  
+#### Copyright (c) 2020-2027 Pedro F. Albanese - ALBANESE Research Lab.  
 Todos os direitos de propriedade intelectual sobre este software pertencem ao autor, Pedro F. Albanese. Vide Lei 9.610/98, Art. 7º, inciso XII.
