@@ -26,7 +26,7 @@
 // use of secure, internationally reviewed algorithms for digital
 // certificates and electronic signatures.
 //
-// Curve E-521 is a high-security elliptic curve consistent with 512-bit
+// Curve E-521 is a high-security elliptic curve consistent with 256-bit
 // security strength and is considered future-safe for use in digital
 // signatures and key agreement protocols.
 //
