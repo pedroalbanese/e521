@@ -51,6 +51,7 @@ import (
 	"encoding/asn1"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math/bits"
 
 	"golang.org/x/crypto/sha3"
@@ -407,7 +408,9 @@ func mustFieldElement(b []byte) *FieldElement {
 
 type Scalar [9]uint64
 
-const scalarBits = 519
+// N tem 519 bits, mas a norma DOC-ICP-01.01 define n = 520.
+// O loop processa 520 bits; o bit 519 é sempre 0 após redução mod N.
+const scalarBits = 520
 
 func scalarFromHex(h string) Scalar {
 	b, err := hex.DecodeString(h)
@@ -900,12 +903,23 @@ func ParsePublicKey(der []byte) (*PublicKey, error) {
 	}, nil
 }
 
+// CurvePrivateKey é o OCTET STRING interno da RFC 8410 §7.
+// Contém os bytes crus da chave privada (seed de 66 bytes).
+type curvePrivateKey []byte
+
+// MarshalPKCS8PrivateKey serializa a chave privada conforme RFC 8410 §7:
+// PrivateKeyInfo.privateKey = OCTET STRING( CurvePrivateKey )
+// CurvePrivateKey = OCTET STRING( seed bytes )
 func (priv *PrivateKey) MarshalPKCS8PrivateKey() ([]byte, error) {
 	if priv == nil {
 		return nil, errors.New("invalid private key")
 	}
 
-	dBytes := priv.D[:]
+	// CurvePrivateKey: OCTET STRING com os 66 bytes da seed
+	inner, err := asn1.Marshal(curvePrivateKey(priv.D[:]))
+	if err != nil {
+		return nil, err
+	}
 
 	privateKeyInfo := struct {
 		Version             int
@@ -916,7 +930,7 @@ func (priv *PrivateKey) MarshalPKCS8PrivateKey() ([]byte, error) {
 		PrivateKeyAlgorithm: pkAlgorithmIdentifier{
 			Algorithm: oidE521EdDSA,
 		},
-		PrivateKey: dBytes,
+		PrivateKey: inner,   // <-- OCTET STRING que contém outro OCTET STRING
 	}
 
 	return asn1.Marshal(privateKeyInfo)
@@ -933,25 +947,38 @@ func ParsePrivateKey(der []byte) (*PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
-
 	if len(rest) != 0 {
 		return nil, errors.New("trailing data in private key")
 	}
-
 	if privateKeyInfo.Version != 0 {
 		return nil, errors.New("unsupported private key version")
 	}
-
 	if !privateKeyInfo.PrivateKeyAlgorithm.Algorithm.Equal(oidE521EdDSA) {
 		return nil, errors.New("unsupported curve OID")
 	}
 
-	if len(privateKeyInfo.PrivateKey) != 66 {
+	// RFC 8410 §7: privateKey = OCTET STRING( CurvePrivateKey )
+	// CurvePrivateKey = OCTET STRING( seed )
+	var inner curvePrivateKey
+	rest2, err := asn1.Unmarshal(privateKeyInfo.PrivateKey, &inner)
+	if err != nil {
+		// Fallback: accept raw OCTET STRING (old format) for backward compat.
+		if len(privateKeyInfo.PrivateKey) == 66 {
+			priv := &PrivateKey{curve: E521}
+			copy(priv.D[:], privateKeyInfo.PrivateKey)
+			return priv, nil
+		}
+		return nil, fmt.Errorf("parse CurvePrivateKey: %w", err)
+	}
+	if len(rest2) != 0 {
+		return nil, errors.New("trailing data in CurvePrivateKey")
+	}
+	if len(inner) != 66 {
 		return nil, errors.New("invalid private key length")
 	}
 
 	priv := &PrivateKey{curve: E521}
-	copy(priv.D[:], privateKeyInfo.PrivateKey)
+	copy(priv.D[:], inner)
 	return priv, nil
 }
 
