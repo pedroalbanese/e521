@@ -524,6 +524,19 @@ func scalarLessThanN(a Scalar) bool {
 	return borrow == 1
 }
 
+// scalarFromCanonicalBytes reads 66 little-endian bytes without reducing them
+// and reports whether the value is below N, as RFC 8032 5.2.7 step 1 asks of S.
+func scalarFromCanonicalBytes(in []byte) (Scalar, bool) {
+	var out Scalar
+	if len(in) != 66 {
+		return out, false
+	}
+	for i, b := range in {
+		out[i/8] |= uint64(b) << uint((i%8)*8)
+	}
+	return out, scalarLessThanN(out)
+}
+
 func scalarIsZero(a Scalar) int {
 	var v uint64
 	for i := range a {
@@ -711,8 +724,8 @@ func (pub *PublicKey) Verify(message, sig []byte) bool {
 		return false
 	}
 	R := &Point{X: Rx, Y: Ry}
-	s := scalarFromLittleEndian(sBytes)
-	if !scalarLessThanN(s) {
+	s, ok := scalarFromCanonicalBytes(sBytes)
+	if !ok {
 		return false
 	}
 	A := &Point{X: pub.X, Y: pub.Y}
@@ -760,8 +773,8 @@ func (pub *PublicKey) VerifyKnowledge(proof []byte) bool {
 		return false
 	}
 	R := &Point{X: Rx, Y: Ry}
-	s := scalarFromLittleEndian(sBytes)
-	if !scalarLessThanN(s) {
+	s, ok := scalarFromCanonicalBytes(sBytes)
+	if !ok {
 		return false
 	}
 	AComp := E521.CompressPoint(pub.X, pub.Y)
