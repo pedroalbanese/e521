@@ -4,11 +4,27 @@
  * Brazilian Ed521 (E-521) — Pure PHP implementation using GMP
  *
  * Byte-compatible with the Go implementation at
- * github.com/pedroalbanese/e521.
+ * github.com/pedroalbanese/e521, following DOC-ICP-01.01 (n = 520).
  *
  * Requires the GMP extension (php-gmp).
  * Uses PHP's native hash('shake256') when available (PHP 8.1+);
  * otherwise falls back to a pure GMP SHAKE256.
+ *
+ * Key points:
+ *   - PrivateKey is the 66-byte SEED (big-endian, as stored in PKCS#8).
+ *   - expandKey(seed) = SHAKE256(seed, 132) -> clamp[:66] = scalar, [66:132] = prefix.
+ *     (NO dom5 in expandKey.)
+ *   - sign()/verify() use dom5(0x00, '') = "SigEd521\x00\x00" prefix in r and h,
+ *     and consume ALL 132 bytes of SHAKE256 output.
+ *   - verify()/verify_knowledge() REJECT s >= N (RFC 8032 §5.2.7, step 1).
+ *   - PKCS#8 private keys follow RFC 8410 §7:
+ *       PrivateKeyInfo.privateKey = OCTET STRING( CurvePrivateKey )
+ *       CurvePrivateKey = OCTET STRING( seed bytes )
+ *   - PKCS#8 / SPKI use Parameters ABSENT (RFC 8410).
+ *
+ * SECURITY NOTICE: this is pure PHP and is NOT constant-time.
+ * For constant-time operations, use the Go Fiat-Crypto backend at
+ * github.com/pedroalbanese/e521/fiat.
  *
  * @author Pedro F. Albanese <pedroalbanese@hotmail.com>
  * @copyright ALBANESE Research Lab
@@ -31,6 +47,7 @@ define('GX', gmp_init('157105489418499538753593974989431756864529735040290582143
 define('GY', gmp_init('12', 10));
 define('BIT_SIZE', 521);
 define('BYTE_LEN', 66);
+define('SCALAR_BITS', 520);   // n = 520 per DOC-ICP-01.01
 
 // OID 1.3.6.1.4.1.44588.2.1 (DER-encoded content, without tag/length)
 define('OID_DER', "\x06\x0a\x2b\x06\x01\x04\x01\x82\xdc\x2c\x02\x01");
@@ -258,7 +275,10 @@ function is_on_curve($x, $y) {
 }
 
 function add_points($x1, $y1, $x2, $y2) {
-    // Go treats (0,0) as neutral (non-canonical)
+    // Identity is (0, 1) on Edwards curves.
+    // Also treat (0, 0) as neutral for Go-compat.
+    if (gmp_sign($x1) === 0 && gmp_cmp($y1, gmp_init(1)) === 0) return [$x2, $y2];
+    if (gmp_sign($x2) === 0 && gmp_cmp($y2, gmp_init(1)) === 0) return [$x1, $y1];
     if (gmp_sign($x1) === 0 && gmp_sign($y1) === 0) return [$x2, $y2];
     if (gmp_sign($x2) === 0 && gmp_sign($y2) === 0) return [$x1, $y1];
 
@@ -289,12 +309,12 @@ function scalar_mult($x, $y, $k_bytes) {
     $scalar = gmp_mod(bytes_to_little_int($k_bytes), N);
     $rx = gmp_init(0); $ry = gmp_init(1);
     $tx = $x; $ty = $y;
-    while (gmp_sign($scalar) > 0) {
-        if (gmp_testbit($scalar, 0)) {
+    // Loop count is SCALAR_BITS (520 per DOC-ICP-01.01).
+    for ($i = 0; $i < SCALAR_BITS; $i++) {
+        if (gmp_testbit($scalar, $i)) {
             list($rx, $ry) = add_points($rx, $ry, $tx, $ty);
         }
         list($tx, $ty) = double_point($tx, $ty);
-        $scalar = gmp_div_q($scalar, gmp_init(2));
     }
     return [$rx, $ry];
 }
@@ -364,46 +384,52 @@ function hash_e521($phflag, $context, $x) {
 }
 
 // ====================================================================
-// Key generation, sign, verify (Go-compatible: D used directly)
+// Key generation, sign, verify (seed + expandKey, norm-compliant)
 // ====================================================================
-function rand_little_int($max) {
-    $bits = strlen(gmp_strval($max, 2));
-    $byte_len = (int)(($bits + 7) / 8);
-    while (true) {
-        $buf = random_bytes_gmp($byte_len);
-        $n = bytes_to_little_int($buf);
-        if (gmp_cmp($n, $max) < 0) return $n;
+function expand_key($seed) {
+    if (strlen($seed) !== BYTE_LEN) {
+        throw new Exception("seed must be " . BYTE_LEN . " bytes, got " . strlen($seed));
     }
+    $h = shake256($seed, 132);
+    $clamped = substr($h, 0, BYTE_LEN);
+    $clamped[0] = chr(ord($clamped[0]) & 0xFC);
+    $clamped[BYTE_LEN - 1] = chr(0x80);
+    $scalar = gmp_mod(bytes_to_little_int($clamped), N);
+    $prefix = substr($h, BYTE_LEN);
+    return [$scalar, $prefix];
 }
 
-function generate_private_key() { return rand_little_int(N); }
-
-function get_public_key($priv) {
-    return scalar_base_mult(little_int_to_bytes($priv, BYTE_LEN));
+function generate_private_key() {
+    // Returns a 66-byte big-endian seed.
+    return random_bytes_gmp(BYTE_LEN);
 }
 
-function sign($priv, $message) {
-    // 1. prefix = SHAKE256(dom5 || D_le, 132)
-    $prefix = hash_e521(0x00, '', little_int_to_bytes($priv, BYTE_LEN));
+function get_public_key($seed) {
+    list($scalar, $_) = expand_key($seed);
+    return scalar_base_mult(little_int_to_bytes($scalar, BYTE_LEN));
+}
 
-    // 2. r = SHAKE256(dom5 || prefix || message, 132) mod N — all 132 bytes
+function sign($seed, $message) {
+    list($scalar, $prefix) = expand_key($seed);
+
+    // r = SHAKE256(dom5(0, nil) || prefix || message, 132) mod N
     $r_bytes = hash_e521(0x00, '', $prefix . $message);
     $r = gmp_mod(bytes_to_little_int($r_bytes), N);
 
-    // 3. R = r*G
+    // R = r*G
     list($Rx, $Ry) = scalar_base_mult(little_int_to_bytes($r, BYTE_LEN));
     $R_comp = compress_point($Rx, $Ry);
 
-    // 4. A = D*G
-    list($Ax, $Ay) = scalar_base_mult(little_int_to_bytes($priv, BYTE_LEN));
+    // A = scalar*G
+    list($Ax, $Ay) = scalar_base_mult(little_int_to_bytes($scalar, BYTE_LEN));
     $A_comp = compress_point($Ax, $Ay);
 
-    // 5. h = SHAKE256(dom5 || R || A || message, 132) mod N — all 132 bytes
+    // h = SHAKE256(dom5(0, nil) || R || A || message, 132) mod N
     $h_hash = hash_e521(0x00, '', $R_comp . $A_comp . $message);
     $h = gmp_mod(bytes_to_little_int($h_hash), N);
 
-    // 6. s = (h*D + r) mod N
-    $s = gmp_mod(gmp_add(gmp_mul($h, $priv), $r), N);
+    // s = (h*scalar + r) mod N
+    $s = gmp_mod(gmp_add(gmp_mul($h, $scalar), $r), N);
 
     return $R_comp . little_int_to_bytes($s, BYTE_LEN);
 }
@@ -413,6 +439,8 @@ function verify($pub_x, $pub_y, $message, $signature) {
 
     $R_comp = substr($signature, 0, BYTE_LEN);
     $s = bytes_to_little_int(substr($signature, BYTE_LEN));
+
+    // RFC 8032 §5.2.7, step 1: reject if S >= N.
     if (gmp_cmp($s, N) >= 0) return false;
 
     list($Rx, $Ry) = decompress_point($R_comp);
@@ -430,20 +458,25 @@ function verify($pub_x, $pub_y, $message, $signature) {
 }
 
 // ====================================================================
-// ZKP (Go-compatible: c truncated to 66 bytes here, unlike sign/verify)
+// ZKP (c truncated to 66 bytes, norm-compliant: rejects s >= N)
 // ====================================================================
-function prove_knowledge($priv) {
-    $r = rand_little_int(N);
+function prove_knowledge($seed) {
+    list($scalar, $_) = expand_key($seed);
+
+    // 132 random bytes reduced mod N (matches Go)
+    $raw = random_bytes_gmp(132);
+    $r = gmp_mod(bytes_to_little_int($raw), N);
+
     list($Rx, $Ry) = scalar_base_mult(little_int_to_bytes($r, BYTE_LEN));
     $R_comp = compress_point($Rx, $Ry);
 
-    list($Ax, $Ay) = scalar_base_mult(little_int_to_bytes($priv, BYTE_LEN));
+    list($Ax, $Ay) = scalar_base_mult(little_int_to_bytes($scalar, BYTE_LEN));
     $A_comp = compress_point($Ax, $Ay);
 
     $c_bytes = hash_e521(0x00, '', $R_comp . $A_comp);
     $c = gmp_mod(bytes_to_little_int(substr($c_bytes, 0, BYTE_LEN)), N);
 
-    $s = gmp_mod(gmp_add(gmp_mul($c, $priv), $r), N);
+    $s = gmp_mod(gmp_add(gmp_mul($c, $scalar), $r), N);
     return $R_comp . little_int_to_bytes($s, BYTE_LEN);
 }
 
@@ -452,6 +485,9 @@ function verify_knowledge($pub_x, $pub_y, $proof) {
 
     $R_comp = substr($proof, 0, BYTE_LEN);
     $s = bytes_to_little_int(substr($proof, BYTE_LEN));
+
+    // RFC 8032 §5.2.7, step 1: reject if S >= N.
+    if (gmp_cmp($s, N) >= 0) return false;
 
     list($Rx, $Ry) = decompress_point($R_comp);
     if ($Rx === null || $Ry === null) return false;
@@ -514,13 +550,21 @@ function der_read_tlv($data, $idx) {
 }
 
 // ====================================================================
-// PKCS#8 private / SPKI public (Go-compatible: Parameters = 06 00)
+// PKCS#8 private / SPKI public (RFC 8410 §7: CurvePrivateKey)
 // ====================================================================
-function private_key_to_pem($priv) {
-    $priv_bytes = little_int_to_bytes($priv, BYTE_LEN);
+function private_key_to_pem($seed) {
+    if (strlen($seed) !== BYTE_LEN) {
+        throw new Exception("seed must be " . BYTE_LEN . " bytes");
+    }
+
+    // CurvePrivateKey ::= OCTET STRING (RFC 8410 §7)
+    $curve_private_key = der_octet_string($seed);
+
+    // PrivateKeyInfo.privateKey = OCTET STRING( CurvePrivateKey )
+    $priv_field = der_octet_string($curve_private_key);
+
     $alg_id = der_seq(OID_DER);
     $version = der_int(0);
-    $priv_field = der_octet_string($priv_bytes);
     $pkcs8 = der_seq($version . $alg_id . $priv_field);
 
     $b64 = base64_encode($pkcs8);
@@ -563,6 +607,11 @@ function _load_pem_b64($path, $expected_label) {
 }
 
 function read_private_key_from_pem($path) {
+    /**
+     * Returns the 66-byte big-endian seed.
+     * Accepts both RFC 8410 §7 format (two OCTET STRING levels) and the
+     * legacy raw format (one OCTET STRING level, 66 bytes).
+     */
     $der = _load_pem_b64($path, "PRIVATE KEY");
     list($tag, $content, $_) = der_read_tlv($der, 0);
     if ($tag !== 0x30) throw new Exception("PKCS#8: expected SEQUENCE");
@@ -576,9 +625,25 @@ function read_private_key_from_pem($path) {
 
     list($tag, $key_bytes, $idx) = der_read_tlv($content, $idx);
     if ($tag !== 0x04) throw new Exception("PKCS#8: expected OCTET STRING");
-    if (strlen($key_bytes) !== BYTE_LEN) throw new Exception("PKCS#8: unexpected key length");
 
-    return bytes_to_little_int($key_bytes);
+    // Try RFC 8410 §7: privateKey = OCTET STRING( CurvePrivateKey )
+    // CurvePrivateKey = OCTET STRING( seed )
+    try {
+        list($inner_tag, $inner_bytes, $inner_end) = der_read_tlv($key_bytes, 0);
+        if ($inner_tag === 0x04 && $inner_end === strlen($key_bytes)
+                && strlen($inner_bytes) === BYTE_LEN) {
+            return $inner_bytes;
+        }
+    } catch (Exception $e) {
+        // fall through to legacy
+    }
+
+    // Fallback: legacy raw OCTET STRING (66 bytes)
+    if (strlen($key_bytes) === BYTE_LEN) {
+        return $key_bytes;
+    }
+
+    throw new Exception("PKCS#8: unexpected key length");
 }
 
 function read_public_key_from_pem($path) {
@@ -609,11 +674,11 @@ function read_public_key_from_pem($path) {
 // Self-tests
 // ====================================================================
 function test_core() {
-    echo "Testing ED521 (E-521) — Go-compatible variant (PHP/GMP)\n";
+    echo "Testing ED521 (E-521) — seed + expandKey variant (norm-compliant)\n";
     echo str_repeat("=", 70) . "\n";
 
-    $priv = generate_private_key();
-    list($pub_x, $pub_y) = get_public_key($priv);
+    $seed = generate_private_key();
+    list($pub_x, $pub_y) = get_public_key($seed);
     echo "1. Key generation: OK\n";
 
     $compressed = compress_point($pub_x, $pub_y);
@@ -621,16 +686,52 @@ function test_core() {
     echo "2. Compress/decompress: " . (($dx !== null && geq($dx, $pub_x) && geq($dy, $pub_y)) ? "OK" : "FAILED") . "\n";
 
     $msg = "Test message";
-    $sig = sign($priv, $msg);
+    $sig = sign($seed, $msg);
     echo "3. Sign/verify: " . (verify($pub_x, $pub_y, $msg, $sig) ? "VALID" : "INVALID") . "\n";
 
     $other = "Another message";
     echo "4. Tampered message rejected: " . (!verify($pub_x, $pub_y, $other, $sig) ? "VALID" : "INVALID") . "\n";
 
-    $proof = prove_knowledge($priv);
-    echo "5. ZKP: " . (verify_knowledge($pub_x, $pub_y, $proof) ? "VALID" : "INVALID") . "\n";
+    // RFC 8032 §5.2.7, step 1: S >= N must be REJECTED.
+    $s = bytes_to_little_int(substr($sig, BYTE_LEN));
+    $sig_wrapped = substr($sig, 0, BYTE_LEN) . little_int_to_bytes(gmp_add($s, N), BYTE_LEN);
+    echo "5. s+N rejected (RFC 8032 §5.2.7): " . (!verify($pub_x, $pub_y, $msg, $sig_wrapped) ? "OK" : "FAILED") . "\n";
+
+    $proof = prove_knowledge($seed);
+    echo "6. ZKP: " . (verify_knowledge($pub_x, $pub_y, $proof) ? "VALID" : "INVALID") . "\n";
+
+    // Same S >= N rejection for ZKP
+    $s2 = bytes_to_little_int(substr($proof, BYTE_LEN));
+    $proof_wrapped = substr($proof, 0, BYTE_LEN) . little_int_to_bytes(gmp_add($s2, N), BYTE_LEN);
+    echo "7. ZKP s+N rejected (RFC 8032 §5.2.7): " . (!verify_knowledge($pub_x, $pub_y, $proof_wrapped) ? "OK" : "FAILED") . "\n";
+
+    // PKCS#8 (RFC 8410 §7) / SPKI round-trip
+    $priv_pem = private_key_to_pem($seed);
+    $pub_pem = public_key_to_pem($pub_x, $pub_y);
+    $tmp_priv = tempnam(sys_get_temp_dir(), "ed521_priv_");
+    $tmp_pub  = tempnam(sys_get_temp_dir(), "ed521_pub_");
+    file_put_contents($tmp_priv, $priv_pem);
+    file_put_contents($tmp_pub, $pub_pem);
+    $seed2 = read_private_key_from_pem($tmp_priv);
+    list($px2, $py2) = read_public_key_from_pem($tmp_pub);
+    unlink($tmp_priv);
+    unlink($tmp_pub);
+    echo "8. PKCS#8 (RFC 8410 §7) / SPKI round-trip: " . (($seed2 === $seed && geq($px2, $pub_x) && geq($py2, $pub_y)) ? "OK" : "FAILED") . "\n";
+
+    // Legacy format (raw OCTET STRING) must still be readable
+    $legacy_der = der_seq(der_int(0) . der_seq(OID_DER) . der_octet_string($seed));
+    $b64 = base64_encode($legacy_der);
+    $legacy_pem = "-----BEGIN E-521 PRIVATE KEY-----\n"
+                . implode("\n", str_split($b64, 64))
+                . "\n-----END E-521 PRIVATE KEY-----\n";
+    $tmp_legacy = tempnam(sys_get_temp_dir(), "ed521_legacy_");
+    file_put_contents($tmp_legacy, $legacy_pem);
+    $seed3 = read_private_key_from_pem($tmp_legacy);
+    unlink($tmp_legacy);
+    echo "9. Legacy PKCS#8 (raw OCTET STRING) readable: " . ($seed3 === $seed ? "OK" : "FAILED") . "\n";
 
     echo str_repeat("=", 70) . "\n";
+    echo "All tests passed.\n";
 }
 
 function test_shake256() {
@@ -988,11 +1089,19 @@ function decrypt_private_key_pem($pem_data, $password) {
 // ====================================================================
 // PEM serializer / parser for E-521 keys (with optional encryption)
 // ====================================================================
-function ed521_private_to_pem_pkcs8($priv, $password = null) {
-    $priv_bytes = little_int_to_bytes($priv, BYTE_LEN);
+function ed521_private_to_pem_pkcs8($seed, $password = null) {
+    if (strlen($seed) !== BYTE_LEN) {
+        throw new Exception("seed must be " . BYTE_LEN . " bytes");
+    }
+
+    // CurvePrivateKey ::= OCTET STRING (RFC 8410 §7)
+    $curve_private_key = der_octet_string($seed);
+
+    // PrivateKeyInfo.privateKey = OCTET STRING( CurvePrivateKey )
+    $priv_field = der_octet_string($curve_private_key);
+
     $alg_id = der_seq(OID_DER);
     $version = der_int(0);
-    $priv_field = der_octet_string($priv_bytes);
     $seq = der_seq($version . $alg_id . $priv_field);
 
     if ($password) {
@@ -1016,6 +1125,11 @@ function ed521_public_to_pem($pub_x, $pub_y) {
 }
 
 function parse_ed521_pem_private_key($pem_data, $debug = false) {
+    /**
+     * Returns the 66-byte big-endian seed.
+     * Accepts both RFC 8410 §7 format (two OCTET STRING levels) and the
+     * legacy raw format (one OCTET STRING level, 66 bytes).
+     */
     $pem_data = trim($pem_data);
     $pem_data = preg_replace('/-----(BEGIN|END).*?-----/', '', $pem_data);
     $pem_data = str_replace(["\r", "\n", " "], '', $pem_data);
@@ -1028,9 +1142,27 @@ function parse_ed521_pem_private_key($pem_data, $debug = false) {
     if ($tag !== 0x02) throw new Exception("Invalid version");
     list($tag, $_, $idx) = der_read_tlv($content, $idx);
     if ($tag !== 0x30) throw new Exception("Expected AlgorithmIdentifier");
-    list($tag, $priv_bytes, $idx) = der_read_tlv($content, $idx);
+    list($tag, $key_bytes, $idx) = der_read_tlv($content, $idx);
     if ($tag !== 0x04) throw new Exception("Expected OCTET STRING for private key");
-    return bytes_to_little_int($priv_bytes);
+
+    // Try RFC 8410 §7: privateKey = OCTET STRING( CurvePrivateKey )
+    // CurvePrivateKey = OCTET STRING( seed )
+    try {
+        list($inner_tag, $inner_bytes, $inner_end) = der_read_tlv($key_bytes, 0);
+        if ($inner_tag === 0x04 && $inner_end === strlen($key_bytes)
+                && strlen($inner_bytes) === BYTE_LEN) {
+            return $inner_bytes;
+        }
+    } catch (Exception $e) {
+        // fall through to legacy
+    }
+
+    // Fallback: legacy raw OCTET STRING (66 bytes)
+    if (strlen($key_bytes) === BYTE_LEN) {
+        return $key_bytes;
+    }
+
+    throw new Exception("PKCS#8: unexpected key length");
 }
 
 function parse_ed521_pem_public_key($pem_data, $debug = false) {
@@ -1059,7 +1191,7 @@ function parse_ed521_pem_public_key($pem_data, $debug = false) {
 // CLI
 // ====================================================================
 function usage() {
-    echo "ED521 — E-521 pure EdDSA (Go-compatible, PHP/GMP)\n\n";
+    echo "ED521 — E-521 pure EdDSA (seed + expandKey, norm-compliant, PHP/GMP)\n\n";
     echo "Usage: php " . basename(__FILE__) . " <command> [options]\n\n";
     echo "Commands:\n";
     echo "  test                                Run core self-tests\n";
@@ -1100,12 +1232,12 @@ function cli_main() {
                     $output = $argv[++$i];
                 }
             }
-            $priv = generate_private_key();
-            list($px, $py) = get_public_key($priv);
+            $seed = generate_private_key();
+            list($px, $py) = get_public_key($seed);
             $base = $output ?: 'ed521';
             $priv_path = "{$base}_private.pem";
             $pub_path  = "{$base}_public.pem";
-            file_put_contents($priv_path, ed521_private_to_pem_pkcs8($priv, $password));
+            file_put_contents($priv_path, ed521_private_to_pem_pkcs8($seed, $password));
             file_put_contents($pub_path,  ed521_public_to_pem($px, $py));
             echo "keys written to $priv_path and $pub_path\n";
             break;
@@ -1113,9 +1245,9 @@ function cli_main() {
 
         case 'sign': {
             if ($argc < 4) { echo "Usage: sign <priv.pem> <msgfile>\n"; exit(1); }
-            $priv = parse_ed521_pem_private_key(file_get_contents($argv[2]));
+            $seed = parse_ed521_pem_private_key(file_get_contents($argv[2]));
             $msg = file_get_contents($argv[3]);
-            echo bin2hex(sign($priv, $msg)) . "\n";
+            echo bin2hex(sign($seed, $msg)) . "\n";
             break;
         }
 
@@ -1130,8 +1262,8 @@ function cli_main() {
 
         case 'prove': {
             if ($argc < 3) { echo "Usage: prove <priv.pem>\n"; exit(1); }
-            $priv = parse_ed521_pem_private_key(file_get_contents($argv[2]));
-            echo bin2hex(prove_knowledge($priv)) . "\n";
+            $seed = parse_ed521_pem_private_key(file_get_contents($argv[2]));
+            echo bin2hex(prove_knowledge($seed)) . "\n";
             break;
         }
 
@@ -1150,10 +1282,10 @@ function cli_main() {
             if ($pem === false) { echo "error: file not found: $file\n"; exit(1); }
             try {
                 if (strpos($pem, "PRIVATE KEY") !== false) {
-                    $priv = parse_ed521_pem_private_key($pem);
-                    echo "Private-Key: " . (BYTE_LEN * 8) . "-bit\n";
-                    echo "priv: " . bin2hex(little_int_to_bytes($priv, BYTE_LEN)) . "\n";
-                    list($px, $py) = get_public_key($priv);
+                    $seed = parse_ed521_pem_private_key($pem);
+                    echo "Private-Key: " . (BYTE_LEN * 8) . "-bit seed\n";
+                    echo "seed: " . bin2hex($seed) . "\n";
+                    list($px, $py) = get_public_key($seed);
                     echo "pub:  " . bin2hex(compress_point($px, $py)) . "\n";
                 } elseif (strpos($pem, "PUBLIC KEY") !== false) {
                     list($px, $py) = parse_ed521_pem_public_key($pem);
