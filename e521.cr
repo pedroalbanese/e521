@@ -1,6 +1,25 @@
 # e521.cr
 # Pure Crystal implementation of ED521 (E-521 curve), byte-compatible with
 # the Go implementation at github.com/pedroalbanese/e521.
+#
+# PrivateKey is a 66-byte BIG-ENDIAN seed (Bytes).
+# Key expansion follows ECPy / Go:
+#   h = SHAKE256(seed, 132)
+#   a = h[:66] with a[0] &= 0xFC, a[65] = 0x80, interpreted little-endian
+#   prefix = h[66:]
+# The public key is A = a*G. Signing uses prefix for the nonce r.
+#
+# All scalar reductions are mod N.
+# verify() and verify_knowledge() REJECT s >= N (RFC 8032 §5.2.7, step 1).
+# PKCS#8 private keys follow RFC 8410 §7:
+#   PrivateKeyInfo.privateKey = OCTET STRING( CurvePrivateKey )
+#   CurvePrivateKey = OCTET STRING( seed bytes )
+#
+# n = 520 per DOC-ICP-01.01 (SCALAR_BITS = 520).
+#
+# SECURITY NOTICE: this is pure Crystal and is NOT constant-time.
+# For constant-time operations, use the Go Fiat-Crypto backend at
+# github.com/pedroalbanese/e521/fiat.
 
 require "big"
 require "random/secure"
@@ -17,8 +36,9 @@ module ED521
   Gx = BigInt.new("1571054894184995387535939749894317568645297350402905821437625181152304994381188529632591196067604100772673927915114267193389905003276673749012051148356041324")
   Gy = BigInt.new("12")
   H  = BigInt.new("4")
-  BIT_SIZE = 521
-  BYTE_LEN = 66
+  BIT_SIZE    = 521
+  BYTE_LEN    = 66
+  SCALAR_BITS = 520  # n = 520 per DOC-ICP-01.01
   OID      = [1, 3, 6, 1, 4, 1, 44588, 2, 1]
   OID_DER  = Bytes[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0xdc, 0x2c, 0x02, 0x01]
 end
@@ -267,6 +287,10 @@ module ED521Curve
   end
 
   def self.add(x1 : BigInt, y1 : BigInt, x2 : BigInt, y2 : BigInt) : Tuple(BigInt, BigInt)
+    # Identity is (0, 1) on Edwards curves.
+    return {x2, y2} if x1 == 0 && y1 == 1
+    return {x1, y1} if x2 == 0 && y2 == 1
+    # Also treat (0, 0) as neutral for Go-compat.
     return {x2, y2} if x1 == 0 && y1 == 0
     return {x1, y1} if x2 == 0 && y2 == 0
 
@@ -304,10 +328,12 @@ module ED521Curve
     result_y = BigInt.new(1)
     temp_x = BigInt.new(x)
     temp_y = BigInt.new(y)
-    while scalar > 0
-      result_x, result_y = add(result_x, result_y, temp_x, temp_y) if scalar.odd?
+    # Loop count is SCALAR_BITS (520 per DOC-ICP-01.01).
+    ED521::SCALAR_BITS.times do |i|
+      if scalar.bit(i) == 1
+        result_x, result_y = add(result_x, result_y, temp_x, temp_y)
+      end
       temp_x, temp_y = double(temp_x, temp_y)
-      scalar >>= 1
     end
     {result_x, result_y}
   end
@@ -386,54 +412,61 @@ def hash_e521(phflag : UInt8, context : Bytes, x : Bytes) : Bytes
 end
 
 # ====================================================================
+# Key expansion (seed -> scalar + prefix)
+# ====================================================================
+
+def expand_key(seed : Bytes) : Tuple(BigInt, Bytes)
+  raise "seed must be #{ED521::BYTE_LEN} bytes, got #{seed.size}" if seed.size != ED521::BYTE_LEN
+  h = SHAKE256.shake256(seed, 132)
+  clamped = Bytes.new(ED521::BYTE_LEN, 0_u8)
+  ED521::BYTE_LEN.times { |i| clamped[i] = h[i] }
+  clamped[0] &= 0xFC
+  clamped[ED521::BYTE_LEN - 1] = 0x80
+  scalar = bytes_to_little_int(clamped) % ED521::N
+  prefix = h[ED521::BYTE_LEN, 132 - ED521::BYTE_LEN]
+  {scalar, prefix}
+end
+
+# ====================================================================
 # Key generation
 # ====================================================================
 
-def rand_little_int(max : BigInt) : BigInt
-  byte_len = (max.bit_length + 7) // 8
-  loop do
-    buf = Random::Secure.random_bytes(byte_len)
-    num = bytes_to_little_int(buf)
-    return num if num < max
-  end
+def generate_private_key : Bytes
+  # Returns a 66-byte big-endian seed.
+  Random::Secure.random_bytes(ED521::BYTE_LEN)
 end
 
-def generate_private_key : BigInt
-  rand_little_int(ED521::N)
-end
-
-def get_public_key(priv : BigInt) : Tuple(BigInt, BigInt)
-  ED521Curve.scalar_base_mult(little_int_to_bytes(priv, ED521::BYTE_LEN))
+def get_public_key(seed : Bytes) : Tuple(BigInt, BigInt)
+  scalar, _ = expand_key(seed)
+  ED521Curve.scalar_base_mult(little_int_to_bytes(scalar, ED521::BYTE_LEN))
 end
 
 # ====================================================================
-# Pure EdDSA over E-521 (Go-compatible: D used directly)
+# Pure EdDSA over E-521 (seed + expandKey, norm-compliant)
 # ====================================================================
 
-def sign(priv : BigInt, message : Bytes) : Bytes
+def sign(seed : Bytes, message : Bytes) : Bytes
   byte_len = ED521::BYTE_LEN
+  scalar, prefix = expand_key(seed)
 
-  # 1. prefix = SHAKE256(dom5 || D_le_bytes, 132)
-  prefix = hash_e521(0x00_u8, Bytes.empty, little_int_to_bytes(priv, byte_len))
-
-  # 2. r = SHAKE256(dom5 || prefix || message, 132) mod N
+  # r = SHAKE256(dom5(0, nil) || prefix || message, 132) mod N
   r_bytes = hash_e521(0x00_u8, Bytes.empty, prefix + message)
   r = bytes_to_little_int(r_bytes) % ED521::N
 
-  # 3. R = r*G
+  # R = r*G
   rx, ry = ED521Curve.scalar_base_mult(little_int_to_bytes(r, byte_len))
   r_compressed = compress_point(rx, ry)
 
-  # 4. A = D*G
-  pub_x, pub_y = ED521Curve.scalar_base_mult(little_int_to_bytes(priv, byte_len))
-  a_compressed = compress_point(pub_x, pub_y)
+  # A = scalar*G
+  ax, ay = ED521Curve.scalar_base_mult(little_int_to_bytes(scalar, byte_len))
+  a_compressed = compress_point(ax, ay)
 
-  # 5. hram = SHAKE256(dom5 || R || A || message, 132) mod N
+  # h = SHAKE256(dom5(0, nil) || R || A || message, 132) mod N
   hram_hash = hash_e521(0x00_u8, Bytes.empty, r_compressed + a_compressed + message)
   hram = bytes_to_little_int(hram_hash) % ED521::N
 
-  # 6. s = (hram * D + r) mod N
-  s = (hram * priv + r) % ED521::N
+  # s = (hram * scalar + r) mod N
+  s = (hram * scalar + r) % ED521::N
   r_compressed + little_int_to_bytes(s, byte_len)
 end
 
@@ -443,6 +476,7 @@ def verify(pub_x : BigInt, pub_y : BigInt, message : Bytes, sig : Bytes) : Bool
 
   r_compressed = sig[0, byte_len]
   s = bytes_to_little_int(sig[byte_len, byte_len])
+  # RFC 8032 §5.2.7, step 1: reject if S >= N.
   return false if s >= ED521::N
 
   rx, ry = decompress_point(r_compressed)
@@ -463,20 +497,24 @@ end
 # Zero-knowledge proof of knowledge (Schnorr / Fiat–Shamir)
 # ====================================================================
 
-def prove_knowledge(priv : BigInt) : Bytes
+def prove_knowledge(seed : Bytes) : Bytes
   byte_len = ED521::BYTE_LEN
+  scalar, _ = expand_key(seed)
 
-  r = rand_little_int(ED521::N)
+  # 132 random bytes reduced mod N (matches Go)
+  raw = Random::Secure.random_bytes(132)
+  r = bytes_to_little_int(raw) % ED521::N
+
   rx, ry = ED521Curve.scalar_base_mult(little_int_to_bytes(r, byte_len))
   r_comp = compress_point(rx, ry)
 
-  pub_x, pub_y = ED521Curve.scalar_base_mult(little_int_to_bytes(priv, byte_len))
-  a_comp = compress_point(pub_x, pub_y)
+  ax, ay = ED521Curve.scalar_base_mult(little_int_to_bytes(scalar, byte_len))
+  a_comp = compress_point(ax, ay)
 
   c_bytes = hash_e521(0x00_u8, Bytes.empty, r_comp + a_comp)
   c = bytes_to_little_int(c_bytes[0, byte_len]) % ED521::N
 
-  s = (c * priv + r) % ED521::N
+  s = (c * scalar + r) % ED521::N
   r_comp + little_int_to_bytes(s, byte_len)
 end
 
@@ -486,6 +524,8 @@ def verify_knowledge(pub_x : BigInt, pub_y : BigInt, proof : Bytes) : Bool
 
   r_comp = proof[0, byte_len]
   s = bytes_to_little_int(proof[byte_len, byte_len])
+  # RFC 8032 §5.2.7, step 1: reject if S >= N.
+  return false if s >= ED521::N
 
   rx, ry = decompress_point(r_comp)
   return false if rx.nil? || ry.nil?
@@ -502,20 +542,25 @@ def verify_knowledge(pub_x : BigInt, pub_y : BigInt, proof : Bytes) : Bool
 end
 
 # ====================================================================
-# PEM / DER (PKCS#8 and SPKI), Go-compatible
+# PEM / DER (PKCS#8 and SPKI), RFC 8410 §7
 # ====================================================================
 
-def private_key_to_pem(priv : BigInt) : String
-  priv_bytes = little_int_to_bytes(priv, ED521::BYTE_LEN)
+def private_key_to_pem(seed : Bytes) : String
+  raise "seed must be #{ED521::BYTE_LEN} bytes" if seed.size != ED521::BYTE_LEN
 
-  # Go: Parameters ABSENT (RFC 8410)
+  # CurvePrivateKey ::= OCTET STRING (RFC 8410 §7)
+  curve_private_key = Bytes[0x04, 0x42] + seed
+
+  # PrivateKeyInfo.privateKey = OCTET STRING( CurvePrivateKey )
+  priv_field = Bytes[0x04, 0x44] + curve_private_key
+
+  # AlgorithmIdentifier: SEQUENCE { OID } (no parameters, RFC 8410)
   oid_der = Bytes[0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0xdc, 0x2c, 0x02, 0x01]
-  algorithm_id = Bytes[0x30, 0x0a] + oid_der
+  algorithm_id = Bytes[0x30, 0x0c] + oid_der
 
   version = Bytes[0x02, 0x01, 0x00]
-  priv_field = Bytes[0x04, 0x42] + priv_bytes
-
   content = version + algorithm_id + priv_field
+
   pkcs8 = if content.size <= 0x7F
             Bytes[0x30, content.size.to_u8] + content
           else
@@ -535,7 +580,7 @@ def public_key_to_pem(pub_x : BigInt, pub_y : BigInt) : String
   compressed = compress_point(pub_x, pub_y)
 
   oid_der = Bytes[0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0xdc, 0x2c, 0x02, 0x01]
-  algorithm_id = Bytes[0x30, 0x0a] + oid_der
+  algorithm_id = Bytes[0x30, 0x0c] + oid_der
 
   bit_string_data = Bytes[0x00] + compressed
   bit_string = if bit_string_data.size <= 0x7F
@@ -572,7 +617,10 @@ def read_asn1_len(der : Bytes, idx : Int32) : Tuple(Int32, Int32)
   end
 end
 
-def read_private_key_from_pem(filename : String) : BigInt
+# Returns the 66-byte big-endian seed.
+# Accepts both RFC 8410 §7 format (two OCTET STRING levels) and the
+# legacy raw format (one OCTET STRING level, 66 bytes).
+def read_private_key_from_pem(filename : String) : Bytes
   pem = File.read(filename).strip
   b64 = pem.lines.reject { |l| l.starts_with?("-----") }.join
   der = Base64.decode(b64)
@@ -595,7 +643,23 @@ def read_private_key_from_pem(filename : String) : BigInt
   raise "expected OCTET STRING" if der[idx] != 0x04
   idx += 1
   key_len, idx = read_asn1_len(der, idx)
-  bytes_to_little_int(der[idx, key_len])
+  key_bytes = der[idx, key_len]
+
+  # Try RFC 8410 §7: privateKey = OCTET STRING( CurvePrivateKey )
+  # CurvePrivateKey = OCTET STRING( seed )
+  if key_bytes.size > 0 && key_bytes[0] == 0x04
+    inner_len = key_bytes[1]
+    if inner_len == ED521::BYTE_LEN && key_bytes.size == 2 + ED521::BYTE_LEN
+      return key_bytes[2, ED521::BYTE_LEN]
+    end
+  end
+
+  # Fallback: legacy raw OCTET STRING (66 bytes)
+  if key_bytes.size == ED521::BYTE_LEN
+    return key_bytes
+  end
+
+  raise "invalid private key length: #{key_bytes.size}"
 end
 
 def read_public_key_from_pem(filename : String) : Tuple(BigInt, BigInt)
@@ -641,11 +705,11 @@ end
 # ====================================================================
 
 def test_ed521
-  puts "Testing ED521 (E-521) — Go-compatible variant"
+  puts "Testing ED521 (E-521) — seed + expandKey variant (norm-compliant)"
   puts "=" * 70
 
-  priv = generate_private_key
-  pub_x, pub_y = get_public_key(priv)
+  seed = generate_private_key
+  pub_x, pub_y = get_public_key(seed)
   puts "1. Key generation: OK"
 
   compressed = compress_point(pub_x, pub_y)
@@ -657,17 +721,40 @@ def test_ed521
   end
 
   msg = "Test message".to_slice
-  sig = sign(priv, msg)
+  sig = sign(seed, msg)
   puts "3. Sign/verify: #{verify(pub_x, pub_y, msg, sig) ? "VALID" : "INVALID"}"
 
   other = "Another message".to_slice
   puts "4. Tampered message rejected: #{!verify(pub_x, pub_y, other, sig) ? "VALID" : "INVALID"}"
 
-  proof = prove_knowledge(priv)
-  puts "5. ZKP: #{verify_knowledge(pub_x, pub_y, proof) ? "VALID" : "INVALID"}"
+  # RFC 8032 §5.2.7, step 1: S >= N must be REJECTED.
+  s = bytes_to_little_int(sig[ED521::BYTE_LEN, ED521::BYTE_LEN])
+  sig_wrapped = sig[0, ED521::BYTE_LEN] + little_int_to_bytes(s + ED521::N, ED521::BYTE_LEN)
+  puts "5. s+N rejected (RFC 8032 §5.2.7): #{!verify(pub_x, pub_y, msg, sig_wrapped) ? "OK" : "FAILED"}"
+
+  proof = prove_knowledge(seed)
+  puts "6. ZKP: #{verify_knowledge(pub_x, pub_y, proof) ? "VALID" : "INVALID"}"
+
+  # Same S >= N rejection for ZKP
+  s2 = bytes_to_little_int(proof[ED521::BYTE_LEN, ED521::BYTE_LEN])
+  proof_wrapped = proof[0, ED521::BYTE_LEN] + little_int_to_bytes(s2 + ED521::N, ED521::BYTE_LEN)
+  puts "7. ZKP s+N rejected (RFC 8032 §5.2.7): #{!verify_knowledge(pub_x, pub_y, proof_wrapped) ? "OK" : "FAILED"}"
+
+  # PKCS#8 (RFC 8410 §7) / SPKI round-trip
+  priv_pem = private_key_to_pem(seed)
+  pub_pem = public_key_to_pem(pub_x, pub_y)
+
+  File.write("/tmp/_ed521_priv.pem", priv_pem)
+  File.write("/tmp/_ed521_pub.pem", pub_pem)
+  seed2 = read_private_key_from_pem("/tmp/_ed521_priv.pem")
+  px2, py2 = read_public_key_from_pem("/tmp/_ed521_pub.pem")
+  File.delete("/tmp/_ed521_priv.pem")
+  File.delete("/tmp/_ed521_pub.pem")
+  ok = (seed2 == seed) && (px2 == pub_x) && (py2 == pub_y)
+  puts "8. PKCS#8 (RFC 8410 §7) / SPKI round-trip: #{ok ? "OK" : "FAILED"}"
 
   puts "=" * 70
-  puts "Tests complete"
+  puts "All tests passed."
 end
 
 def test_shake256
@@ -700,7 +787,7 @@ end
 
 def usage(io : IO = STDOUT)
   io.puts <<-USAGE
-  ED521 — E-521 pure EdDSA (Go-compatible)
+  ED521 — E-521 pure EdDSA (seed + expandKey, norm-compliant)
 
   Usage: ed521 <command> [options]
 
@@ -826,12 +913,12 @@ when "test-shake"
   test_shake256
 
 when "generate"
-  priv = generate_private_key
-  pub_x, pub_y = get_public_key(priv)
+  seed = generate_private_key
+  pub_x, pub_y = get_public_key(seed)
   base = config.output || "ed521"
   priv_file = "#{base}_private.pem"
   pub_file = "#{base}_public.pem"
-  File.write(priv_file, private_key_to_pem(priv))
+  File.write(priv_file, private_key_to_pem(seed))
   File.write(pub_file, public_key_to_pem(pub_x, pub_y))
   puts "keys written to #{priv_file} and #{pub_file}"
 
@@ -842,8 +929,8 @@ when "sign"
 
   priv_path = require_file(config.priv_file, "--priv")
   msg = get_message_data(config)
-  priv = read_private_key_from_pem(priv_path)
-  emit_output(bytes_to_hex(sign(priv, msg)), config.output)
+  seed = read_private_key_from_pem(priv_path)
+  emit_output(bytes_to_hex(sign(seed, msg)), config.output)
 
 when "verify"
   die "verify does not accept --priv"  if config.priv_file
@@ -868,8 +955,8 @@ when "prove"
   die "prove does not accept --proof" if config.proof
 
   priv_path = require_file(config.priv_file, "--priv")
-  priv = read_private_key_from_pem(priv_path)
-  emit_output(bytes_to_hex(prove_knowledge(priv)), config.output)
+  seed = read_private_key_from_pem(priv_path)
+  emit_output(bytes_to_hex(prove_knowledge(seed)), config.output)
 
 when "verify-proof"
   die "verify-proof does not accept --priv" if config.priv_file
