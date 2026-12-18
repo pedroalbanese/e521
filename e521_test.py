@@ -588,7 +588,7 @@ def test_icpbrasil_v7_self_signature():
     Mirrors TestICPBrasilV7SelfSignature: verify the self-signature of the
     ICP-Brasil v7 root certificate using Ed521, without crypto/x509.
     """
-    cert_path = "../../testdata/ICP-Brasilv7.crt"
+    cert_path = "testdata/ICP-Brasilv7.crt"
     if not os.path.exists(cert_path):
         pytest.skip(f"certificate not found: {cert_path}")
 
