@@ -1,0 +1,39 @@
+# This CITATION.cff file was generated with cffinit.
+# Visit https://bit.ly/cffinit to generate yours today!
+
+cff-version: 1.2.0
+title: EdDSA over Edwards E-521 Elliptic Curve
+message: >-
+  If you use this software, please cite it using the
+  metadata from this file.
+type: software
+authors:
+  - given-names: Pedro
+    family-names: Fernandes Albanese
+    email: pedroalbanese@hotmail.com
+    affiliation: ALBANESE Research Lab
+    orcid: 'https://orcid.org/0009-0003-3163-5551'
+repository-code: 'https://github.com/pedroalbanese/e521'
+repository-artifact: 'https://github.com/pedroalbanese/edgetk'
+abstract: >-
+  Pure Go implementation of EdDSA over Curve E-521 (Ed521)
+  as specified in the Brazilian national cryptographic
+  standards (ITI DOC-ICP-01.01). Includes a constant-time
+  Fiat-Crypto backend (fiat package) for production signing,
+  PKCS#8/SPKI serialization (RFC 8410), and interoperability
+  with the ICP-Brasil ecosystem.
+keywords:
+  - EdDSA
+  - Ed521
+  - E-521
+  - elliptic curve
+  - cryptography
+  - ICP-Brasil
+  - DOC-ICP-01.01
+  - Go
+  - Fiat-Crypto
+  - constant-time
+  - PKCS#8
+  - RFC 8410
+  - digital signature
+license: ISC
