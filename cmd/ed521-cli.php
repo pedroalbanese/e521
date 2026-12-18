@@ -2,7 +2,7 @@
 // ed521_cli.php - Ed521 CLI Tool (edgetk-style)
 // Usage: php ed521_cli.php [command] [options]
 //
-// Requires: ed521_gmp.php (the GMP-based core).
+// Requires: e521.php (the GMP-based core, seed-based API).
 // All numeric operations use GMP; no BCMath is used.
 
 require_once('e521.php');
@@ -72,7 +72,6 @@ function get_password($confirm = false) {
     return $password;
 }
 
-// Helper: does the given PEM string look like an encrypted key?
 function pem_is_encrypted($pem_data) {
     foreach (explode("\n", $pem_data) as $line) {
         if (strpos($line, "Proc-Type:") === 0 && strpos($line, "ENCRYPTED") !== false) {
@@ -80,18 +79,6 @@ function pem_is_encrypted($pem_data) {
         }
     }
     return false;
-}
-
-// Helper: convert a GMP value to a 66-byte big-endian hex string, padding
-// with zeros as the edgetk output expects.
-function gmp_to_display_hex($value, $byte_len = 66) {
-    $be = gmp_export($value, 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN);
-    if (strlen($be) < $byte_len) {
-        $be = str_repeat("\x00", $byte_len - strlen($be)) . $be;
-    } elseif (strlen($be) > $byte_len) {
-        $be = substr($be, -$byte_len);
-    }
-    return bin2hex($be);
 }
 
 // Format a hex string as colon-separated pairs, 15 bytes per line.
@@ -141,36 +128,29 @@ function edgetk_style_parse_key($key_file, $debug = false) {
                     }
                     echo "-----END E-521 PRIVATE KEY-----\n\n";
 
-                    // Save to a temp file and let the core parse it
-                    $tmp = tempnam(sys_get_temp_dir(), 'e521');
-                    file_put_contents(
-                        $tmp,
+                    // Parse the DER directly
+                    $seed = parse_ed521_pem_private_key(
                         "-----BEGIN E-521 PRIVATE KEY-----\n" .
                         implode("\n", $pem_lines) . "\n" .
                         "-----END E-521 PRIVATE KEY-----\n"
                     );
-                    try {
-                        $private_key = read_private_key_from_pem($tmp);
-                    } finally {
-                        @unlink($tmp);
-                    }
                 } catch (Exception $e) {
                     echo "✖ Decryption failed: " . $e->getMessage() . "\n";
                     return 1;
                 }
             } else {
                 echo $pem_data;
-                $private_key = read_private_key_from_pem($key_file);
+                $seed = parse_ed521_pem_private_key($pem_data);
             }
 
-            $priv_bytes = little_int_to_bytes($private_key, BYTE_LEN);
-            $hex = gmp_to_display_hex($private_key, BYTE_LEN);
+            // seed is 66 bytes (string)
+            $hex = bin2hex($seed);
 
-            echo "Private-Key: (" . (BYTE_LEN * 8) . " bit)\n";
-            echo "priv:\n";
+            echo "Private-Key: (" . (BYTE_LEN * 8) . " bit seed)\n";
+            echo "seed:\n";
             echo format_hex_lines($hex);
 
-            list($pub_x, $pub_y) = get_public_key($private_key);
+            list($pub_x, $pub_y) = get_public_key($seed);
             $compressed_pub = compress_point($pub_x, $pub_y);
 
             echo "pub:\n";
@@ -192,7 +172,7 @@ function edgetk_style_parse_key($key_file, $debug = false) {
         // ---- Public key ----
         if (strpos($pem_data, "PUBLIC KEY") !== false) {
             echo $pem_data;
-            list($pub_x, $pub_y) = read_public_key_from_pem($key_file);
+            list($pub_x, $pub_y) = parse_ed521_pem_public_key($pem_data);
             $compressed_pub = compress_point($pub_x, $pub_y);
 
             echo "Public-Key: (" . (strlen($compressed_pub) * 8) . " bit)\n";
@@ -239,15 +219,15 @@ function cmd_generate($args) {
         }
     }
 
-    echo "Generating Ed521 key pair...\n";
-    $priv = generate_private_key();
-    list($px, $py) = get_public_key($priv);
+    echo "Generating Ed521 key pair (seed-based)...\n";
+    $seed = generate_private_key();
+    list($px, $py) = get_public_key($seed);
 
     $priv_file = rtrim($output_dir, '/') . '/' . $name . '_private.pem';
     $pub_file  = rtrim($output_dir, '/') . '/' . $name . '_public.pem';
 
-    file_put_contents($priv_file, private_key_to_pem($priv, $password));
-    file_put_contents($pub_file,  public_key_to_pem($px, $py));
+    file_put_contents($priv_file, ed521_private_to_pem_pkcs8($seed, $password));
+    file_put_contents($pub_file,  ed521_public_to_pem($px, $py));
 
     echo "✓ Key pair generated successfully:\n";
     echo "  Private: $priv_file " . ($password ? "(encrypted)" : "") . "\n";
@@ -287,16 +267,11 @@ function cmd_sign($args) {
             $der = decrypt_private_key_pem($pem_data, $password);
             $b64 = base64_encode($der);
             $lines = str_split($b64, 64);
-            $tmp = tempnam(sys_get_temp_dir(), 'e521');
-            file_put_contents($tmp, "-----BEGIN E-521 PRIVATE KEY-----\n" . implode("\n", $lines) . "\n-----END E-521 PRIVATE KEY-----\n");
-            try {
-                $priv = read_private_key_from_pem($tmp);
-            } finally {
-                @unlink($tmp);
-            }
+            $pem = "-----BEGIN E-521 PRIVATE KEY-----\n" . implode("\n", $lines) . "\n-----END E-521 PRIVATE KEY-----\n";
+            $seed = parse_ed521_pem_private_key($pem);
             echo "✓ Private key decrypted\n";
         } else {
-            $priv = read_private_key_from_pem($key_file);
+            $seed = parse_ed521_pem_private_key($pem_data);
         }
     } catch (Exception $e) {
         echo "ERROR: Failed to load private key: " . $e->getMessage() . "\n";
@@ -314,7 +289,7 @@ function cmd_sign($args) {
     }
 
     echo "\nSigning...\n";
-    $sig = sign($priv, $message);
+    $sig = sign($seed, $message);
     echo "✓ Signature generated (" . strlen($sig) . " bytes)\n";
 
     if ($output_file) {
@@ -348,7 +323,7 @@ function cmd_verify($args) {
 
     echo "Loading public key...\n";
     try {
-        list($px, $py) = read_public_key_from_pem($key_file);
+        list($px, $py) = parse_ed521_pem_public_key(file_get_contents($key_file));
         echo "✓ Public key loaded\n";
     } catch (Exception $e) {
         echo "ERROR: Failed to load public key: " . $e->getMessage() . "\n";
@@ -367,7 +342,6 @@ function cmd_verify($args) {
     if ($sig_file) {
         $raw = @file_get_contents($sig_file);
         if ($raw === false) { echo "ERROR: Cannot read signature: $sig_file\n"; return 1; }
-        // If file looks like hex text, decode it; otherwise treat as raw bytes.
         if (strlen($raw) === 2 * BYTE_LEN * 2 && ctype_xdigit(trim($raw))) {
             $sig = hex2bin(trim($raw));
         } else {

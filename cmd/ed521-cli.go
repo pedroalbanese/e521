@@ -2,7 +2,9 @@
 //
 // EDGE Crypto Toolbox — Go port of ed521-cli.py
 //
-// Uses the reference implementation github.com/pedroalbanese/e521.
+// Uses the e521-Crypto constant-time backend:
+//   github.com/pedroalbanese/e521/e521
+//
 // Subcommands mirror the Python CLI:
 //
 //   edge-toolbox ed521 gen          [--priv FILE] [--pub FILE]
@@ -15,7 +17,7 @@
 //
 // Build:
 //   go mod init edge-toolbox
-//   go get github.com/pedroalbanese/e521
+//   go get github.com/pedroalbanese/e521/e521
 //   go build -o edge-toolbox edge-toolbox.go
 //
 // Note: password-encrypted PEM (Curupira-192-CBC) is not provided by the Go
@@ -34,7 +36,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/pedroalbanese/e521"
+	"github.com/pedroalbanese/e521/fiat"
 )
 
 // ====================================================================
@@ -131,7 +133,7 @@ func cmdGen(args []string) int {
 		return 1
 	}
 
-	fmt.Println("Generating Ed521 keys (521-bit curve)...")
+	fmt.Println("Generating Ed521 keys (521-bit curve, e521-Crypto constant-time)...")
 	priv, err := e521.GenerateKey()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "✖ generate failed: %v\n", err)
@@ -334,7 +336,7 @@ func cmdVerifyProof(args []string) int {
 }
 
 func cmdTest(_ []string) int {
-	fmt.Println("=== E-521 EdDSA Test Suite (via github.com/pedroalbanese/e521) ===")
+	fmt.Println("=== E-521 EdDSA Test Suite (via github.com/pedroalbanese/e521/e521) ===")
 	fmt.Println()
 
 	fmt.Println("1. Key generation test:")
@@ -345,13 +347,13 @@ func cmdTest(_ []string) int {
 	}
 	pub := priv.GetPublic()
 	fmt.Printf("   Public key on curve: %v\n",
-		e521.E521().IsOnCurve(pub.X, pub.Y))
+		e521.E521.IsOnCurve(pub.X, pub.Y))
 
 	fmt.Println("\n2. Point compression test:")
-	curve := e521.E521()
-	comp := curve.CompressPoint(pub.X, pub.Y)
-	dx, dy := curve.DecompressPoint(comp)
-	ok := dx != nil && dy != nil && dx.Cmp(pub.X) == 0 && dy.Cmp(pub.Y) == 0
+	comp := e521.E521.CompressPoint(pub.X, pub.Y)
+	dx, dy, err := e521.E521.DecompressPoint(comp)
+	ok := err == nil && dx != nil && dy != nil &&
+		dx.Equal(pub.X) == 1 && dy.Equal(pub.Y) == 1
 	fmt.Printf("   Compression successful: %d bytes\n", len(comp))
 	fmt.Printf("   Decompression correct: %v\n", ok)
 
@@ -389,9 +391,9 @@ func cmdTest(_ []string) int {
 	parsedPriv, err1 := parsePrivateKeyPEM([]byte(privPEM))
 	parsedPub, err2 := parsePublicKeyPEM([]byte(pubPEM))
 	fmt.Printf("   Private key serialization correct: %v\n",
-		err1 == nil && parsedPriv.D.Cmp(priv.D) == 0)
+		err1 == nil && parsedPriv.D == priv.D)
 	fmt.Printf("   Public key serialization correct: %v\n",
-		err2 == nil && parsedPub.X.Cmp(pub.X) == 0 && parsedPub.Y.Cmp(pub.Y) == 0)
+		err2 == nil && parsedPub.X.Equal(pub.X) == 1 && parsedPub.Y.Equal(pub.Y) == 1)
 
 	fmt.Println("\n=== All tests passed! ===")
 	return 0
@@ -441,16 +443,15 @@ func cmdParse(args []string) int {
 			return 1
 		}
 		pub := priv.GetPublic()
-		curve := e521.E521()
-		comp := curve.CompressPoint(pub.X, pub.Y)
+		comp := e521.E521.CompressPoint(pub.X, pub.Y)
 
 		fmt.Print(pemStr)
 		if !strings.HasSuffix(pemStr, "\n") {
 			fmt.Println()
 		}
-		fmt.Printf("\nPrivate-Key: (%d bit)\n", curve.BitSize+3)
-		fmt.Println("priv:")
-		printHexColonLines(compressedPrivHex(priv))
+		fmt.Printf("\nPrivate-Key: (%d bit seed)\n", len(priv.D)*8)
+		fmt.Println("seed:")
+		printHexColonLines(hex.EncodeToString(priv.D[:]))
 		fmt.Println("pub:")
 		printHexColonLines(hex.EncodeToString(comp))
 		fmt.Println("ASN1 OID: 1.3.6.1.4.1.44588.2.1")
@@ -462,8 +463,7 @@ func cmdParse(args []string) int {
 			fmt.Fprintf(os.Stderr, "✖ parse public key: %v\n", err)
 			return 1
 		}
-		curve := e521.E521()
-		comp := curve.CompressPoint(pub.X, pub.Y)
+		comp := e521.E521.CompressPoint(pub.X, pub.Y)
 		compHex := hex.EncodeToString(comp)
 
 		fmt.Print(pemStr)
@@ -492,18 +492,6 @@ func cmdParse(args []string) int {
 // Helpers
 // ====================================================================
 
-func compressedPrivHex(priv *e521.PrivateKey) string {
-	const n = 66
-	be := priv.D.Bytes()
-	if len(be) < n {
-		pad := make([]byte, n-len(be))
-		be = append(pad, be...)
-	} else if len(be) > n {
-		be = be[len(be)-n:]
-	}
-	return hex.EncodeToString(be)
-}
-
 func printHexColonLines(hexStr string) {
 	const chunk = 30
 	for i := 0; i < len(hexStr); i += chunk {
@@ -528,7 +516,7 @@ func printHexColonLines(hexStr string) {
 // ====================================================================
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "EDGE Crypto Toolbox (Go) — ED521")
+	fmt.Fprintln(os.Stderr, "EDGE Crypto Toolbox (Go) — ED521 (e521-Crypto constant-time)")
 	fmt.Fprintln(os.Stderr)
 	fmt.Fprintln(os.Stderr, "Usage: edge-toolbox ed521 <command> [options]")
 	fmt.Fprintln(os.Stderr)
