@@ -50,7 +50,7 @@ type itiCRL struct {
 
 func readITI(t *testing.T, name string) []byte {
 	t.Helper()
-	der, err := os.ReadFile("../../../testdata/" + name)
+	der, err := os.ReadFile("testdata/" + name)
 	if err != nil {
 		t.Fatal(err)
 	}
