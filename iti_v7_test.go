@@ -50,7 +50,7 @@ type itiCRL struct {
 
 func readITI(t *testing.T, name string) []byte {
 	t.Helper()
-	der, err := os.ReadFile("testdata/" + name)
+	der, err := os.ReadFile("../../../testdata/" + name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +233,7 @@ func TestMarshalPrivateKeyHasNoParameters(t *testing.T) {
 		t.Fatalf("the private key's AlgorithmIdentifier has a parameters field: %x", info.Algorithm.Parameters.FullBytes)
 	}
 	back, err := ParsePrivateKey(der)
-	if err != nil || back.D.Cmp(priv.D) != 0 {
+	if err != nil || !bytes.Equal(back.D[:], priv.D[:]) {
 		t.Fatalf("round trip failed: %v", err)
 	}
 }
@@ -293,7 +293,7 @@ func TestParseKeysWrittenWithParameters(t *testing.T) {
 		t.Fatal(err)
 	}
 	back, err := ParsePrivateKey(der)
-	if err != nil || back.D.Cmp(priv.D) != 0 {
+	if err != nil || !bytes.Equal(back.D[:], priv.D[:]) {
 		t.Fatalf("a private key written with the parameters field is not read: %v", err)
 	}
 }
