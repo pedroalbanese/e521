@@ -13,6 +13,7 @@
  * Key points:
  *   - PrivateKey is the 66-byte SEED (big-endian, as stored in PKCS#8).
  *   - expandKey(seed) = SHAKE256(seed, 132) -> clamp[:66] = scalar, [66:132] = prefix.
+ *     Clamp: a[0] &= 0xFC, a[65] = 0x01 (bit 520, n = 520 per DOC-ICP-01.01).
  *     (NO dom5 in expandKey.)
  *   - sign()/verify() use dom5(0x00, '') = "SigEd521\x00\x00" prefix in r and h,
  *     and consume ALL 132 bytes of SHAKE256 output.
@@ -393,7 +394,8 @@ function expand_key($seed) {
     $h = shake256($seed, 132);
     $clamped = substr($h, 0, BYTE_LEN);
     $clamped[0] = chr(ord($clamped[0]) & 0xFC);
-    $clamped[BYTE_LEN - 1] = chr(0x80);
+    // DOC-ICP-01.01, section 2: n = 520 (the 2^520 bit set, none above it)
+    $clamped[BYTE_LEN - 1] = chr(0x01);   // <-- clamp novo
     $scalar = gmp_mod(bytes_to_little_int($clamped), N);
     $prefix = substr($h, BYTE_LEN);
     return [$scalar, $prefix];
