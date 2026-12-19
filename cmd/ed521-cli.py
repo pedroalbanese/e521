@@ -214,7 +214,8 @@ def ed521_expand_key(seed: bytes) -> Tuple[int, bytes]:
 
     clamped = bytearray(digest[:ED521_BYTE_LEN])
     clamped[0] &= 0xFC
-    clamped[ED521_BYTE_LEN - 1] = 0x80
+    # DOC-ICP-01.01, section 2: n = 520 (the 2^520 bit set, none above it)
+    clamped[ED521_BYTE_LEN - 1] = 0x01
 
     scalar = bytes_to_little_int(bytes(clamped)) % N
     prefix = digest[ED521_BYTE_LEN:]
