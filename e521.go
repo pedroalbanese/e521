@@ -305,7 +305,7 @@ func GenerateKeyWithReader(reader io.Reader) (*PrivateKey, error) {
 
 // scalarAndPrefix expands the seed into (scalar, prefix).
 // h = SHAKE256(seed, 132) -- NO dom5
-// clamped = h[:66] with clamped[0] &= 0xFC, clamped[65] = 0x80
+// clamped = h[:66] with clamped[0] &= 0xFC, clamped[65] = 0x01 (bit 520)
 // scalar = little-endian(clamped) mod N
 // prefix = h[66:132]
 func (priv *PrivateKey) scalarAndPrefix() (*big.Int, []byte) {
@@ -317,7 +317,9 @@ func (priv *PrivateKey) scalarAndPrefix() (*big.Int, []byte) {
 	clamped := make([]byte, 66)
 	copy(clamped, digest[:66])
 	clamped[0] &= 0xFC
-	clamped[65] = 0x80
+	// DOC-ICP-01.01, section 2: n = 520. The scalar has the 2^520 bit set and
+	// none above it (RFC 8032, section 3: "exactly n + 1 bits").
+	clamped[65] = 0x01
 
 	scalar := bytesToLittleInt(clamped)
 	scalar.Mod(scalar, E521().N)
