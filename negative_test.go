@@ -67,8 +67,9 @@ func TestDecompressPointRejectsOracleNegativeKeys(t *testing.T) {
 
 func negativeSigner(t *testing.T) (*PrivateKey, *PublicKey, []byte, []byte) {
 	t.Helper()
-	d, _ := new(big.Int).SetString(testScalar, 16)
-	priv := &PrivateKey{D: d, curve: E521()}
+	seed := testSeed(t)
+	priv := &PrivateKey{curve: E521()}
+	priv.D = seed
 	msg := []byte("Test message for digital signature")
 	sig, err := priv.Sign(msg)
 	if err != nil {
