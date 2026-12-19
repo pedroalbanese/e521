@@ -4,9 +4,9 @@
 # the Go implementation at github.com/pedroalbanese/e521 (seed + expandKey).
 #
 # PrivateKey is a 66-byte BIG-ENDIAN seed (bytes).
-# Key expansion follows ECPy / Go:
+# Key expansion follows DOC-ICP-01.01, section 2 (as ECPy, except the bit set: n = 520):
 #   h = SHAKE256(seed, 132)
-#   a = h[:66] with a[0] &= 0xFC, a[65] = 0x80, interpreted little-endian
+#   a = h[:66] with a[0] &= 0xFC, a[65] = 0x01 (bit 520), interpreted little-endian
 #   prefix = h[66:]
 # The public key is A = a*G. Signing uses prefix for the nonce r.
 #
@@ -233,7 +233,7 @@ def hash_e521(phflag: int, context: bytes, x: bytes) -> bytes:
 
 
 # ====================================================================
-# Key expansion (ECPy / Go compatible; seed is BIG-ENDIAN bytes)
+# Key expansion (DOC-ICP-01.01, n = 520; seed is BIG-ENDIAN bytes)
 # ====================================================================
 
 def expand_key(seed: bytes) -> Tuple[int, bytes]:
@@ -242,7 +242,8 @@ def expand_key(seed: bytes) -> Tuple[int, bytes]:
     h = shake_256(seed).digest(132)
     clamped = bytearray(h[:BYTE_LEN])
     clamped[0] &= 0xFC
-    clamped[-1] = 0x80
+    # DOC-ICP-01.01, section 2: n = 520 (the 2^520 bit set, none above it)
+    clamped[-1] = 0x01
     scalar = bytes_to_little_int(bytes(clamped)) % N
     prefix = h[BYTE_LEN:]
     return scalar, prefix

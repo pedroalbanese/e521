@@ -704,13 +704,14 @@ func (c *Curve) DecompressPoint(data []byte) (*FieldElement, *FieldElement, erro
 }
 
 // ============================================================
-// Expansão de chave (ECPy-compatível)
+// Expansão de chave (DOC-ICP-01.01, seção 2)
 // ============================================================
 
-// expandKey expande a seed de 66 bytes em (scalar, prefix) conforme ECPy:
+// expandKey expande a seed de 66 bytes em (scalar, prefix). Como no ECPy,
+// menos o bit ligado: o ECPy liga o 527, a tabela da norma diz n = 520.
 //
 //	h = SHAKE256(seed, 132)         -- SEM dom5
-//	clamped = h[:66] com clamped[0] &= 0xFC, clamped[65] = 0x80
+//	clamped = h[:66] com clamped[0] &= 0xFC, clamped[65] = 0x01 (bit 520)
 //	scalar = little-endian(clamped) mod N
 //	prefix = h[66:132]
 func expandKey(privateBytes []byte) (scalar Scalar, prefix []byte) {
@@ -721,7 +722,9 @@ func expandKey(privateBytes []byte) (scalar Scalar, prefix []byte) {
 	clamped := make([]byte, 66)
 	copy(clamped, digest[:66])
 	clamped[0] &= 0xfc
-	clamped[65] = 0x80
+	// DOC-ICP-01.01, seção 2: n = 520. O escalar tem o bit 2^520 ligado e
+	// nenhum acima dele (RFC 8032, seção 3: "exactly n + 1 bits").
+	clamped[65] = 0x01
 	scalar = scalarFromLittleEndian(clamped)
 	prefix = digest[66:]
 	return

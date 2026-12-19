@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/sha3"
@@ -173,4 +175,51 @@ func TestDom5(t *testing.T) {
 		}
 	}()
 	dom5(0, make([]byte, 256))
+}
+
+// A seed gives the public key of the independent vectors. The oracle follows
+// DOC-ICP-01.01's table (n = 520): the scalar has the 2^520 bit set. With
+// another bit set, the signatures above still verify, but the same seed is
+// another key pair in a program that follows the table.
+func TestSeedGivesTheIndependentPublicKey(t *testing.T) {
+	raw, err := os.ReadFile("../testdata/ed521-pure.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Seeds   []string `json:"seeds"`
+		Vectors []struct {
+			Name   string `json:"name"`
+			Public string `json:"public"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Seeds) == 0 {
+		t.Fatal("no seeds in ed521-pure.json")
+	}
+	for i, s := range f.Seeds {
+		want := ""
+		for _, v := range f.Vectors {
+			if strings.HasPrefix(v.Name, fmt.Sprintf("pure-key%d-", i)) {
+				want = v.Public
+				break
+			}
+		}
+		if want == "" {
+			t.Fatalf("no vector for seed %d", i)
+		}
+		priv := &PrivateKey{curve: E521}
+		seed := mustHex(t, s)
+		if len(seed) != len(priv.D) {
+			t.Fatalf("seed %d has %d octets", i, len(seed))
+		}
+		copy(priv.D[:], seed)
+		pub := priv.GetPublic()
+		got := hex.EncodeToString(E521.CompressPoint(pub.X, pub.Y))
+		if got != want {
+			t.Errorf("seed %d: public key\n got  %s\n want %s", i, got, want)
+		}
+	}
 }
