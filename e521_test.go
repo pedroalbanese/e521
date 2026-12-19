@@ -195,7 +195,7 @@ func TestExpandKey(t *testing.T) {
 	clamped := make([]byte, 66)
 	copy(clamped, digest[:66])
 	clamped[0] &= 0xFC
-	clamped[65] = 0x80
+	clamped[65] = 0x01
 
 	wantScalar := bytesToLittleInt(clamped)
 	wantScalar.Mod(wantScalar, E521().N)

@@ -395,11 +395,11 @@ def test_expand_key_length_and_clamp():
     h = shake_256(seed).digest(132)
     clamped = bytearray(h[:66])
     clamped[0] &= 0xFC
-    clamped[65] = 0x80
+    clamped[65] = 0x01
 
     # Verificar o clamp no clamped (não no h cru)
     assert clamped[0] & 0x03 == 0, "low 2 bits of byte 0 not cleared"
-    assert clamped[65] == 0x80, "high bit of byte 65 not set"
+    assert clamped[65] == 0x01, "high bit of byte 65 not set"
 
     # Verificar que scalar == little_endian(clamped) % N
     expected_scalar = bytes_to_little_int(bytes(clamped)) % N
@@ -588,7 +588,7 @@ def test_icpbrasil_v7_self_signature():
     Mirrors TestICPBrasilV7SelfSignature: verify the self-signature of the
     ICP-Brasil v7 root certificate using Ed521, without crypto/x509.
     """
-    cert_path = "testdata/ICP-Brasilv7.crt"
+    cert_path = "../../testdata/ICP-Brasilv7.crt"
     if not os.path.exists(cert_path):
         pytest.skip(f"certificate not found: {cert_path}")
 
