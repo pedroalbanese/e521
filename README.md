@@ -11,6 +11,8 @@ Brazil's national public key cryptographic standards are defined in the **DOC-IC
 
 This algorithm is officially approved through the **Instrução Normativa ITI nº 22, de 23 de março de 2022**, which consolidates and updates the cryptographic requirements under Brazilian law, ensuring strong digital security for certificates and signatures in national electronic documents and transactions.
 
+The curve is listed in Daniel J. Bernstein and Tanja Lange's **SafeCurves** project (https://safecurves.cr.yp.to) as a safe choice for elliptic-curve cryptography, meeting the project's criteria for twist security, complete Montgomery ladder, and resistance to timing attacks at the algorithmic level.
+
 Diego F. Aranha, Paulo S. L. M. Barreto, Geovandro C. C. F. Pereira, Jefferson Ricardini. "A note on high-security general-purpose elliptic curves." 2013. https://eprint.iacr.org/2013/647
 
 **Source:**  
